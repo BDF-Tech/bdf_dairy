@@ -1,0 +1,23 @@
+{
+ "custom_fields": [
+  {
+   "dt": "Purchase Invoice",
+   "fieldname": "custom_tanker_inward",
+   "fieldtype": "Link",
+   "label": "Tanker Inward",
+   "options": "Tanker Inward",
+   "insert_after": "supplier",
+   "read_only": 1,
+   "no_copy": 1,
+   "is_system_generated": 0,
+   "name": "Purchase Invoice-custom_tanker_inward",
+   "module": "BDF Dairy",
+   "modified": "2026-11-26 12:00:00.000000"
+  }
+ ],
+ "custom_perms": [],
+ "doctype": "Purchase Invoice",
+ "links": [],
+ "property_setters": [],
+ "sync_on_migrate": 1
+}

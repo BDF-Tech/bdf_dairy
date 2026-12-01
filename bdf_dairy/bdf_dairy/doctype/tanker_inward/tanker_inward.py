@@ -4,6 +4,7 @@ from frappe.utils import flt
 
 # All quantities are calculated in KG. Litre fields are display only: litre = kg / KG_PER_LITRE
 KG_PER_LITRE = 1.03
+BULK_MILK_SUPPLIER_GROUP = "Bulk Milk Purchase"
 
 
 def kg_to_litre(kg):
@@ -11,7 +12,14 @@ def kg_to_litre(kg):
 
 
 class TankerInward(Document):
+	def is_bulk_inward(self):
+		return self.inward_type == "Bulk Inward"
+
 	def before_submit(self):
+		if self.is_bulk_inward():
+			self.submit_bulk_inward()
+			return
+
 		diff_qty = sum(flt(diff.qty_in_kg) for diff in self.difference_of_dcs_and_tanker_milk_received)
 
 		if flt(self.si_qty_in_kg) > 0 and not self.sales_item:
@@ -34,6 +42,76 @@ class TankerInward(Document):
 			self.material_receipt_to_excess(round(diff_qty, 3))
 		if diff_qty < 0:
 			self.material_transfer_from_tanker_to_loss(round(abs(diff_qty), 3))
+
+	def submit_bulk_inward(self):
+		# Bulk milk bought from a supplier: it goes straight into the plant warehouse,
+		# and a draft Purchase Invoice is made for accounts to set the real rate and submit
+		if not self.plant_warehouse:
+			frappe.throw("Plant Warehouse is Mandatory")
+
+		self.create_stock_entry(
+			stock_entry_type="Material Receipt",
+			items=[{
+				"item_code": self.get_item(),
+				"qty": flt(self.bulk_qty_in_kg, 3),
+				"uom": "Kg",
+				"conversion_factor": 0.9709,
+				"t_warehouse": self.plant_warehouse
+			}],
+			user_remark=self.vehicle_number
+		)
+		self.purchase_invoice = self.create_bulk_purchase_invoice()
+
+	def create_bulk_purchase_invoice(self):
+		pi = frappe.new_doc("Purchase Invoice")
+		pi.supplier = self.supplier
+		pi.company = frappe.get_cached_value("Cost Center", self.cost_center, "company")
+		pi.cost_center = self.cost_center
+		pi.set_posting_time = 1
+		pi.posting_date = self.tanker_inward_date
+		pi.bill_date = self.tanker_inward_date
+		pi.due_date = self.tanker_inward_date
+		pi.update_stock = 0
+		pi.custom_tanker_inward = self.name
+		pi.remarks = (
+			f"Bulk milk from Tanker Inward {self.name}: {flt(self.bulk_qty_in_kg, 3)} KG, "
+			f"FAT {flt(self.bulk_fat, 2)} / SNF {flt(self.bulk_snf, 2)}, "
+			f"KG FAT {flt(self.bulk_kg_fat, 3)} / KG SNF {flt(self.bulk_kg_snf, 3)}"
+		)
+		pi.append("items", {
+			"item_code": self.get_item(),
+			"qty": flt(self.bulk_qty_in_kg, 3),
+			"uom": "Kg",
+			"conversion_factor": 0.9709,
+			"rate": flt(self.bulk_rate),
+			"cost_center": self.cost_center,
+		})
+		pi.insert()
+		return pi.name
+
+	def validate_bulk_inward(self):
+		if self.supplier and frappe.db.get_value("Supplier", self.supplier, "supplier_group") != BULK_MILK_SUPPLIER_GROUP:
+			frappe.throw(f"Supplier {self.supplier} is not in Supplier Group {BULK_MILK_SUPPLIER_GROUP}")
+		if flt(self.bulk_qty_in_kg) <= 0:
+			frappe.throw("Qty in KG must be greater than 0 for a Bulk Inward")
+		if flt(self.bulk_fat) <= 0 or flt(self.bulk_snf) <= 0:
+			frappe.throw("FAT and SNF are Mandatory for a Bulk Inward")
+
+		# A Bulk Inward has no DCS / CP / tanker milk
+		self.cp_collection = 0
+		for table in (
+			"milk_received_from_dcs",
+			"milk_received_from_cp_tanker",
+			"milk_received_from_tanker",
+			"difference_of_dcs_and_tanker_milk_received",
+		):
+			self.set(table, [])
+
+	def calculate_bulk_inward(self):
+		kg = flt(self.bulk_qty_in_kg)
+		self.bulk_qty_in_litre = kg_to_litre(kg)
+		self.bulk_kg_fat = kg * flt(self.bulk_fat) / 100
+		self.bulk_kg_snf = kg * flt(self.bulk_snf) / 100
 
 	def material_receipt_to_tanker(self, qty):
 		self.create_stock_entry(
@@ -221,8 +299,30 @@ class TankerInward(Document):
 		return sum(flt(diff.qty_in_kg) for diff in self.difference_of_dcs_and_tanker_milk_received if flt(diff.qty_in_kg) > 0)
 
 	def validate(self):
+		if self.is_bulk_inward():
+			self.validate_bulk_inward()
+			return
+
+		self.validate_own_collection_mandatory()
 		self.clear_cp_tanker_rows_for_cp_collection()
 		self.validate_cp_tanker_inwards()
+
+	def validate_own_collection_mandatory(self):
+		# Mandatory only for Own Collection (mandatory_depends_on in the doctype is checked by the form only)
+		missing = [
+			self.meta.get_label(fieldname)
+			for fieldname in (
+				"milk_received_from_dcs",
+				"tanker_warehouse",
+				"excess_warehouse",
+				"loss_warehouse",
+				"si_dcs",
+				"sales_item",
+			)
+			if not self.get(fieldname)
+		]
+		if missing:
+			frappe.throw("Mandatory fields required: " + ", ".join(missing), frappe.MandatoryError)
 
 	def clear_cp_tanker_rows_for_cp_collection(self):
 		# A CP collection inward itself never receives milk from other CP tankers
@@ -254,6 +354,10 @@ class TankerInward(Document):
 			frappe.throw(f"CP Tanker Inward already used in another submitted Tanker Inward: {used}")
 
 	def before_save(self):
+		if self.is_bulk_inward():
+			self.calculate_bulk_inward()
+			return
+
 		if flt(self.si_qty_in_kg) < flt(self.sr_qty_in_kg):
 			frappe.throw(f"Return Qty Can Not Greater Than Sales Qty.")
 

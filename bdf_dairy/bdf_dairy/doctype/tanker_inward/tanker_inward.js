@@ -1,7 +1,11 @@
 // Copyright (c) 2024, BDF and contributors
 // For license information, please see license.txt
+const BULK_MILK_SUPPLIER_GROUP = 'Bulk Milk Purchase';
+
 frappe.ui.form.on('Tanker Inward', {
     async refresh(frm) {
+        // A Bulk Inward makes its own Stock Entry and Purchase Invoice on submit
+        if (frm.doc.inward_type === 'Bulk Inward') return;
         try {
             // Get linked stock entries
             const linkedStockEntriesResponse = await frappe.call({
@@ -99,6 +103,14 @@ frappe.ui.form.on('Tanker Inward', {
         }
     },
     setup(frm){
+        frm.set_query('supplier', function(){
+            return {
+                filters: {
+                    supplier_group: BULK_MILK_SUPPLIER_GROUP,
+                    disabled: 0
+                }
+            }
+        })
         frm.set_query('dcs', 'milk_received_from_tanker', function(){
             return {
                 filters: {
@@ -117,14 +129,24 @@ frappe.ui.form.on('Tanker Inward', {
         })
     },
     before_save(frm){
-        const today = new Date();
-        const formattedDate = today.toISOString().split('T')[0];
-        frm.set_value('tanker_inward_date', formattedDate)
+        set_tanker_inward_date(frm);
     },
     before_submit(frm){
-        const today = new Date();
-        const formattedDate = today.toISOString().split('T')[0];
-        frm.set_value('tanker_inward_date', formattedDate)
+        set_tanker_inward_date(frm);
+    },
+    inward_type(frm) {
+        if (frm.doc.inward_type === 'Bulk Inward' && !frm.doc.tanker_inward_date) {
+            frm.set_value('tanker_inward_date', frappe.datetime.get_today());
+        }
+    },
+    bulk_qty_in_kg(frm) {
+        calculate_bulk_inward(frm);
+    },
+    bulk_fat(frm) {
+        calculate_bulk_inward(frm);
+    },
+    bulk_snf(frm) {
+        calculate_bulk_inward(frm);
     },
     from_date: function(frm) {
         if(frm.doc.from_date && frm.doc.to_date && frm.doc.from_shift && frm.doc.to_shift && frm.doc.milk_type && frm.doc.dcs){
@@ -161,7 +183,29 @@ frappe.ui.form.on('Tanker Inward', {
     }
 });
 
+// Own Collection: Tanker Inward Date is always today.
+// Bulk Inward: the user picks it, as it becomes the Purchase Invoice date.
+function set_tanker_inward_date(frm) {
+    if (frm.doc.inward_type === 'Bulk Inward') {
+        if (!frm.doc.tanker_inward_date) {
+            frm.set_value('tanker_inward_date', frappe.datetime.get_today());
+        }
+        return;
+    }
+    const today = new Date();
+    const formattedDate = today.toISOString().split('T')[0];
+    frm.set_value('tanker_inward_date', formattedDate)
+}
+
+function calculate_bulk_inward(frm) {
+    const kg = flt(frm.doc.bulk_qty_in_kg);
+    frm.set_value('bulk_qty_in_litre', kg_to_litre(kg));
+    frm.set_value('bulk_kg_fat', (kg * flt(frm.doc.bulk_fat)) / 100);
+    frm.set_value('bulk_kg_snf', (kg * flt(frm.doc.bulk_snf)) / 100);
+}
+
 function get_milk_entry_data(frm) {
+    if (frm.doc.inward_type === 'Bulk Inward') return;
     frm.call({
         method: 'get_milk_entry_data',
         doc: frm.doc,
