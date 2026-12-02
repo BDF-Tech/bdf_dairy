@@ -860,12 +860,32 @@ class FarmerBilling(Document):
         being paid. Same pattern as the farmer invoices: commit per invoice, carry on after
         an error, and skip team leads that already have a live invoice (safe to retry).
         """
+        # Check the database, never the in-memory rows: Retry is called with the browser's
+        # copy of the doc, which may not know an invoice was already made (caused duplicate
+        # team lead invoices on 2026-11-02).
+        # Remarks start with this line; the slab summary follows on the next lines.
+        remark_head = f"Team lead incentive paid by Farmer Billing {self.name}"
+        existing = {
+            pi.supplier: pi.name for pi in frappe.get_all(
+                "Purchase Invoice",
+                filters={
+                    "remarks": ["like", f"{remark_head}%"],
+                    "docstatus": ["in", [0, 1]],
+                },
+                fields=["name", "supplier", "remarks"],
+            )
+            if pi.remarks == remark_head or pi.remarks.startswith(remark_head + "\n")
+        }
+        for row in self.team_lead_incentive:
+            if row.team_lead in existing:
+                row.purchase_invoice = existing[row.team_lead]
+                frappe.db.set_value(
+                    "Farmer Billing Team Incentive", row.name,
+                    "purchase_invoice", row.purchase_invoice, update_modified=False,
+                )
         pending = [
             row for row in self.team_lead_incentive
-            if flt(row.month_incentive) > 0 and not (
-                row.purchase_invoice
-                and frappe.db.get_value("Purchase Invoice", row.purchase_invoice, "docstatus") in (0, 1)
-            )
+            if flt(row.month_incentive) > 0 and row.team_lead not in existing
         ]
         if not pending:
             return
@@ -887,11 +907,18 @@ class FarmerBilling(Document):
                 "team_lead": ["is", "set"],
                 "incentive_amount": [">", 0],
             },
-            fields=["parent", "team_lead", "count(name) as members", "sum(qty) as qty",
-                    "sum(incentive_amount) as amount"],
-            group_by="parent, team_lead",
+            fields=["parent", "team_lead", "incentive_rate", "count(name) as members",
+                    "sum(qty) as qty", "sum(incentive_amount) as amount"],
+            group_by="parent, team_lead, incentive_rate",
         ):
             parts_by_team_lead.setdefault(r.team_lead, []).append(r)
+
+        # Slab label per rate, e.g. 1.5 -> "0 - 100 L"
+        slab_label = {}
+        for s in frappe.get_single("Farmer Incentive Settings").slabs:
+            label = (f"{flt(s.above_qty):g} - {flt(s.up_to_qty):g} Kg" if flt(s.up_to_qty)
+                     else f"above {flt(s.above_qty):g} Kg")
+            slab_label.setdefault(flt(s.rate, 2), label)
 
         created_count = 0
         failed = []
@@ -899,7 +926,7 @@ class FarmerBilling(Document):
             try:
                 parts = sorted(
                     parts_by_team_lead.get(row.team_lead, []),
-                    key=lambda p: getdate(billings[p.parent].from_date),
+                    key=lambda p: (getdate(billings[p.parent].from_date), flt(p.incentive_rate)),
                 )
                 if flt(sum(flt(p.amount) for p in parts), 2) != flt(row.month_incentive, 2):
                     frappe.throw(
@@ -915,24 +942,43 @@ class FarmerBilling(Document):
                 purchase_inv.company = self.company
                 purchase_inv.cost_center = self.cost_center
                 purchase_inv.custom_remark = row.team_lead
-                purchase_inv.remarks = f"Team lead incentive paid by Farmer Billing {self.name}"
+                # Remarks: one line per slab for the whole month, e.g.
+                # "Slab 0 - 100 Kg @ Rs 1.5: 230 Kg = Rs 345.0"
+                slab_totals = {}
+                for p in parts:
+                    rate = flt(p.incentive_rate, 2)
+                    t = slab_totals.setdefault(rate, [0, 0])
+                    t[0] += flt(p.qty)
+                    t[1] += flt(p.amount)
+                purchase_inv.remarks = "\n".join(
+                    [remark_head] + [
+                        f"Slab {slab_label.get(rate, '')} @ Rs {rate}: "
+                        f"{flt(qty, 2)} Kg = Rs {flt(amount, 2)}"
+                        for rate, (qty, amount) in sorted(slab_totals.items())
+                    ] + [f"Total: Rs {flt(row.month_incentive, 2)}"]
+                )
 
+                # One row per billing cycle + slab: qty = milk Kg, rate = slab rate,
+                # so the invoice itself shows Kg x Rate = Amount.
                 for p in parts:
                     billing = billings[p.parent]
+                    rate = flt(p.incentive_rate, 2)
+                    qty = flt(p.qty, 2)
                     purchase_inv.append("items", {
                         "item_code": incentive_item,
-                        "qty": 1,
-                        "rate": flt(p.amount, 2),
+                        "qty": qty,
+                        "rate": rate,
                         "cost_center": self.cost_center,
                         "description": (
                             f"Team lead incentive {formatdate(billing.from_date)} to "
-                            f"{formatdate(billing.to_date)}: {p.members} member(s), "
-                            f"{flt(p.qty, 2)} L ({billing.name})"
+                            f"{formatdate(billing.to_date)} | Slab {slab_label.get(rate, '')} | "
+                            f"{p.members} farmer(s) | {qty} Kg x Rs {rate} = Rs {flt(p.amount, 2)} "
+                            f"({billing.name})"
                         ),
                     })
 
+                # Left as Draft: accounts checks and submits team lead invoices themselves.
                 purchase_inv.save()
-                purchase_inv.submit()
                 frappe.db.set_value(
                     "Farmer Billing Team Incentive", row.name,
                     "purchase_invoice", purchase_inv.name, update_modified=False,
@@ -967,7 +1013,7 @@ class FarmerBilling(Document):
             )
         else:
             frappe.msgprint(
-                f"<b>{created_count}</b> team lead Purchase Invoice(s) created.",
+                f"<b>{created_count}</b> team lead Purchase Invoice(s) created as Draft.",
                 title="Team Lead Incentive",
                 indicator="green",
             )
@@ -979,6 +1025,8 @@ class FarmerBilling(Document):
         Idempotency check inside create_purchase_invoice() automatically skips
         farmers who already have a PI for this billing.
         """
+        # The browser sends its own (possibly stale) copy of the doc; work from the database.
+        self.reload()
         if self.docstatus != 1:
             frappe.throw("Farmer Billing must be submitted before retrying.")
         self.create_purchase_invoice()
@@ -1020,9 +1068,20 @@ class FarmerBilling(Document):
 
     def cancel_team_lead_invoices(self):
         for row in self.team_lead_incentive:
-            if row.purchase_invoice and frappe.db.get_value("Purchase Invoice", row.purchase_invoice, "docstatus") == 1:
+            if not row.purchase_invoice:
+                continue
+            docstatus = frappe.db.get_value("Purchase Invoice", row.purchase_invoice, "docstatus")
+            if docstatus == 1:
                 frappe.get_doc("Purchase Invoice", row.purchase_invoice).cancel()
                 frappe.msgprint(f"Team lead Purchase Invoice {row.purchase_invoice} has been cancelled.")
+            elif docstatus == 0:
+                # Unlink first: Frappe refuses to delete a doc that any row still links to
+                frappe.db.set_value(
+                    "Farmer Billing Team Incentive", row.name,
+                    "purchase_invoice", None, update_modified=False,
+                )
+                frappe.delete_doc("Purchase Invoice", row.purchase_invoice)
+                frappe.msgprint(f"Draft team lead Purchase Invoice {row.purchase_invoice} has been deleted.")
 
         # Billings this one paid become payable again at the next month-end
         for name in frappe.get_all(
